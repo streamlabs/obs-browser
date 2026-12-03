@@ -59,6 +59,8 @@ target_sources(
     obs-browser-plugin.cpp
     obs-browser-source.cpp
     obs-browser-source.hpp
+    profile-migration.cpp
+    profile-migration.hpp
 )
 
 if(OS_MACOS)
@@ -87,3 +89,13 @@ if(ENABLE_BROWSER_PANELS)
 endif()
 
 set_target_properties_obs(obs-browser PROPERTIES FOLDER plugins/obs-browser PREFIX "")
+
+if(BUILD_TESTING)
+  add_executable(obs-browser-profile-migration-test tests/profile-migration-test.cpp profile-migration.cpp)
+  target_compile_features(obs-browser-profile-migration-test PRIVATE cxx_std_20)
+  target_include_directories(obs-browser-profile-migration-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME obs-browser-profile-migration-test COMMAND obs-browser-profile-migration-test)
+  if(TARGET tests)
+    add_dependencies(tests obs-browser-profile-migration-test)
+  endif()
+endif()

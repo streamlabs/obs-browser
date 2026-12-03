@@ -35,6 +35,7 @@
 #include "browser-scheme.hpp"
 #include "browser-app.hpp"
 #include "browser-version.h"
+#include "profile-migration.hpp"
 
 #include "cef-headers.hpp"
 
@@ -97,20 +98,6 @@ static int adapterCount = 0;
 static std::wstring deviceId;
 
 bool hwaccel = false;
-
-namespace {
-// Naive conversions between char* (Ex. from libobs) and filesystem::path using the platform codepage.
-std::filesystem::path pathFromUtf8(const char *path)
-{
-	return std::filesystem::path{reinterpret_cast<const char8_t *>(path)};
-}
-
-std::string utf8BytesFromPath(std::filesystem::path path)
-{
-	const std::u8string u8 = path.u8string();
-	return std::string{u8.begin(), u8.end()};
-}
-} // namespace
 
 /* ========================================================================= */
 
@@ -643,6 +630,21 @@ static bool BrowserInit(obs_data_t *settings_obs)
 	}
 #endif
 
+#if CHROME_VERSION_BUILD > 6533
+	try {
+		if (MigrateBrowserProfiles(std::filesystem::path{reinterpret_cast<const char8_t *>(conf_path.Get())})) {
+			blog(LOG_INFO, "[obs-browser]: Browser profile migration completed.");
+		}
+	} catch (const std::filesystem::filesystem_error &error) {
+		blog(LOG_ERROR,
+		     "[obs-browser]: Browser profile migration could not finish: %s. "
+		     "It will retry on the next launch.",
+		     error.what());
+		SignalBrowserInitializationComplete();
+		return false;
+	}
+#endif
+
 #if defined(__APPLE__) || defined(_WIN32) || !defined(ENABLE_WAYLAND)
 	app = new BrowserApp(tex_sharing_avail);
 #else
@@ -1096,121 +1098,8 @@ static void check_hwaccel_support(void)
 #endif
 #endif
 
-#if CHROME_VERSION_BUILD > 6533
-static void MigrateProfileConfigDir(filesystem::path oldDir, filesystem::path newDir, bool makeDirs)
-{
-	namespace fs = std::filesystem;
-
-	BPtr<char> configPath = obs_module_config_path(".");
-	fs::path rootPath{pathFromUtf8(configPath.Get())};
-
-	fs::path oldPath = rootPath / oldDir;
-	fs::path newPath = rootPath / newDir;
-
-	if (!fs::exists(oldPath)) {
-		return;
-	}
-
-	try {
-		if (makeDirs && !fs::exists(newPath)) {
-			fs::create_directories(newPath);
-		}
-		const auto copyOptions = fs::copy_options::recursive;
-		fs::copy(oldPath, newPath, copyOptions);
-	} catch (const fs::filesystem_error &error) {
-		blog(LOG_WARNING, "[obs-browser]: Error migrating cookies for '%s': %s", oldPath.c_str(), error.what());
-	}
-}
-
-static void MigrateDefaultProfileSubdirs(filesystem::path parent, bool makeDirs)
-{
-	namespace fs = std::filesystem;
-
-	constexpr std::array<std::u8string_view, 3> kMigrationDirectories{
-		u8"Local Storage",
-		u8"Session Storage",
-		u8"Network",
-	};
-	constexpr std::u8string_view kDefaultDirectoryPrefix{u8"Default"};
-
-	for (std::u8string_view directory : kMigrationDirectories) {
-		fs::path oldDirectory = parent / directory;
-		fs::path newDirectory = parent / kDefaultDirectoryPrefix / directory;
-
-		MigrateProfileConfigDir(oldDirectory, newDirectory, makeDirs);
-	}
-}
-
-static void MigrateToChromeRuntime()
-{
-	namespace fs = std::filesystem;
-	BPtr<char> defaultConfigPath = obs_module_config_path("Default");
-	fs::path defaultPath{pathFromUtf8(defaultConfigPath.Get())};
-	// User has already previously launched with Chrome Runtime
-	if (fs::exists(defaultPath)) {
-		blog(LOG_INFO, "[obs-browser]: Chrome Runtime Default profile detected. No migration necessary.");
-		return;
-	}
-
-	BPtr<char> localPrefsConfigPath = obs_module_config_path("LocalPrefs.json");
-	fs::path localPrefs{pathFromUtf8(localPrefsConfigPath.Get())};
-	// User has never launched old OBS Browser before
-	if (!fs::exists(localPrefs)) {
-		blog(LOG_DEBUG, "[obs-browser]: Alloy Runtime preferences not found. No migration necessary.");
-		return;
-	}
-
-	blog(LOG_INFO, "[obs-browser]: Migrating files to Chrome Runtime...");
-
-	try {
-		fs::create_directories(defaultPath);
-	} catch (const fs::filesystem_error &error) {
-		blog(LOG_WARNING, "[obs-browser]: Error creating Default profile: %s", error.what());
-	}
-
-	MigrateDefaultProfileSubdirs("", false);
-
-	BPtr<char> newLocalPrefsConfigPath = obs_module_config_path("Local State");
-	fs::path newLocalPrefs{pathFromUtf8(newLocalPrefsConfigPath.Get())};
-	try {
-		fs::copy(localPrefs, newLocalPrefs);
-	} catch (const fs::filesystem_error &error) {
-		blog(LOG_WARNING, "[obs-browser]: Error migrating preferences: %s", error.what());
-	}
-
-	constexpr std::string_view prefix = "obs_profile_cookies";
-
-	BPtr<char> serviceProfilesPath = obs_module_config_path(prefix.data());
-	fs::path serviceProfiles{pathFromUtf8(serviceProfilesPath.Get())};
-	if (fs::exists(serviceProfiles)) {
-		// User has service integration cookies that also must be copied
-		for (auto const &dir_entry : std::filesystem::directory_iterator{serviceProfiles}) {
-			if (!dir_entry.is_directory()) {
-				continue;
-			}
-			fs::path name{dir_entry.path().filename()};
-
-			fs::path oldDir = fs::path{prefix} / name;
-
-			fs::path newDir{prefix};
-			newDir += "_";
-			newDir += name;
-
-			MigrateProfileConfigDir(oldDir, newDir, true);
-
-			blog(LOG_INFO, "[obs-browser]: Migrated cookies for %s.", utf8BytesFromPath(name).c_str());
-		}
-	}
-
-	blog(LOG_INFO, "[obs-browser]: Migration of browser cookies and session completed.");
-}
-#endif
-
 bool obs_module_load(void)
 {
-#if CHROME_VERSION_BUILD > 6533
-	MigrateToChromeRuntime();
-#endif
 #ifdef ENABLE_BROWSER_QT_LOOP
 	qRegisterMetaType<MessageTask>("MessageTask");
 #endif
